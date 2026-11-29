@@ -310,6 +310,106 @@ export async function deleteVocabularyRecord(id) {
   }
 }
 
+export async function deleteWordSetAndExclusiveVocabulary(id) {
+  validateStoreName(STORES.wordSets);
+  if (!id) {
+    throw new TypeError('A word set id is required.');
+  }
+
+  let validationError;
+  const deletedVocabularyIds = [];
+  const updatedVocabularyRecords = [];
+
+  try {
+    const database = await openDatabase();
+    const transaction = database.transaction([STORES.vocabulary, STORES.wordSets], 'readwrite');
+    const vocabularyStore = transaction.objectStore(STORES.vocabulary);
+    const wordSetsStore = transaction.objectStore(STORES.wordSets);
+    const wordSetsRequest = wordSetsStore.getAll();
+    const vocabularyRequest = vocabularyStore.getAll();
+    let wordSets;
+    let vocabulary;
+    let applied = false;
+
+    const applyDeletion = () => {
+      if (!wordSets || !vocabulary || applied) return;
+      const wordSet = wordSets.find((item) => item.id === id);
+      if (!wordSet) {
+        validationError = new Error('Không tìm thấy bộ từ cần xóa.');
+        transaction.abort();
+        return;
+      }
+
+      applied = true;
+      const otherWordSets = wordSets.filter((item) => item.id !== id);
+      const otherSetIds = new Set(otherWordSets.map((item) => item.id));
+      const otherVocabularyIds = new Set(otherWordSets.flatMap((item) => (
+        Array.isArray(item.vocabularyIds) ? item.vocabularyIds : []
+      )));
+      const targetVocabularyIds = new Set([
+        ...(Array.isArray(wordSet.vocabularyIds) ? wordSet.vocabularyIds : []),
+        ...vocabulary
+          .filter((record) => Array.isArray(record.wordSetIds) && record.wordSetIds.includes(id))
+          .map((record) => record.id),
+      ]);
+      const vocabularyById = new Map(vocabulary.map((record) => [record.id, record]));
+
+      for (const vocabularyId of targetVocabularyIds) {
+        const record = vocabularyById.get(vocabularyId);
+        if (!record) continue;
+
+        const linkedToAnotherSet = otherVocabularyIds.has(vocabularyId)
+          || (Array.isArray(record.wordSetIds)
+            && record.wordSetIds.some((wordSetId) => otherSetIds.has(wordSetId)));
+        if (!linkedToAnotherSet) {
+          vocabularyStore.delete(vocabularyId);
+          deletedVocabularyIds.push(vocabularyId);
+          continue;
+        }
+
+        const wordSetIds = Array.isArray(record.wordSetIds)
+          ? record.wordSetIds.filter((wordSetId) => wordSetId !== id)
+          : [];
+        const remainingSet = otherWordSets.find((item) => (
+          (Array.isArray(item.vocabularyIds) && item.vocabularyIds.includes(vocabularyId))
+          || wordSetIds.includes(item.id)
+        ));
+        if (wordSetIds.length !== (record.wordSetIds || []).length || record.wordSet === wordSet.name) {
+          const updatedRecord = {
+            ...record,
+            wordSetIds,
+            wordSet: record.wordSet === wordSet.name ? (remainingSet?.name || '') : record.wordSet,
+            updatedAt: new Date().toISOString(),
+          };
+          vocabularyStore.put(updatedRecord);
+          updatedVocabularyRecords.push(updatedRecord);
+        }
+      }
+
+      wordSetsStore.delete(id);
+    };
+
+    wordSetsRequest.onsuccess = () => {
+      wordSets = wordSetsRequest.result;
+      applyDeletion();
+    };
+    vocabularyRequest.onsuccess = () => {
+      vocabulary = vocabularyRequest.result;
+      applyDeletion();
+    };
+
+    await transactionResult(transaction, wordSetsRequest);
+  } catch (error) {
+    if (validationError) throw validationError;
+    throw databaseError(error, 'delete word set and exclusive vocabulary', STORES.wordSets);
+  }
+
+  deletedVocabularyIds.forEach((vocabularyId) => scheduleRecordSync('delete', STORES.vocabulary, vocabularyId));
+  updatedVocabularyRecords.forEach((record) => scheduleRecordSync('upsert', STORES.vocabulary, record));
+  scheduleRecordSync('delete', STORES.wordSets, id);
+  return { deletedVocabularyCount: deletedVocabularyIds.length };
+}
+
 export async function findRecords(storeName, predicate) {
   if (typeof predicate !== 'function') {
     throw new TypeError('A predicate function is required.');

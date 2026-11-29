@@ -355,9 +355,9 @@ export async function initializeVocabularySetPage() {
         detailBulkForm.reset();
         detailBulkForm.hidden = true;
       }
-      if (action === 'delete' && await showConfirm(`Xóa bộ từ "${wordSet.name}"? Từ vựng sẽ vẫn được giữ lại.`, {
+      if (action === 'delete' && await showConfirm(`Xóa bộ từ "${wordSet.name}"? Các từ chỉ thuộc bộ này sẽ bị xóa khỏi kho; từ đang dùng ở bộ khác sẽ được giữ lại.`, {
         title: 'Xóa bộ từ?',
-        confirmLabel: 'Xóa bộ từ',
+        confirmLabel: 'Xóa bộ và từ riêng',
         destructive: true,
       })) {
         await removeWordSet(wordSet.id);
@@ -1174,9 +1174,9 @@ export async function initializeVocabularyPage() {
         setForm.querySelector('[name="name"]').value = set.name;
         syncSetColorPalette(set.color);
       }
-      if (actionElement.dataset.setAction === 'delete' && await showConfirm(`Xóa bộ từ "${set.name}"? Từ vựng sẽ vẫn được giữ lại.`, {
+      if (actionElement.dataset.setAction === 'delete' && await showConfirm(`Xóa bộ từ "${set.name}"? Các từ chỉ thuộc bộ này sẽ bị xóa khỏi kho; từ đang dùng ở bộ khác sẽ được giữ lại.`, {
         title: 'Xóa bộ từ?',
-        confirmLabel: 'Xóa bộ từ',
+        confirmLabel: 'Xóa bộ và từ riêng',
         destructive: true,
       })) {
         await removeWordSet(set.id);

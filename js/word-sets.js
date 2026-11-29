@@ -1,7 +1,7 @@
 import {
   STORES,
   addRecord,
-  deleteRecord,
+  deleteWordSetAndExclusiveVocabulary,
   getAllRecords,
   updateRecord,
 } from './db.js';
@@ -49,9 +49,7 @@ export const editWordSet = (record) => {
 };
 
 export async function removeWordSet(id) {
-  const wordSet = await listWordSets().then((sets) => sets.find((set) => set.id === id));
-  if (!wordSet) throw new Error('Không tìm thấy bộ từ cần xóa.');
-  return deleteRecord(STORES.wordSets, id);
+  return deleteWordSetAndExclusiveVocabulary(id);
 }
 
 export async function addVocabularyToSet(setId, vocabularyId) {

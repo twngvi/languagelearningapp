@@ -2,9 +2,11 @@ import { supabase } from './supabase.js';
 
 const SYNC_TABLE = 'app_records';
 let syncTimer;
+let pendingFlush;
 let fullSync;
 let realtimeChannel;
 let realtimeSyncTimer;
+let retryDelay = 1000;
 const pendingSyncs = new Map();
 
 function notify(status, detail = '') {
@@ -12,7 +14,7 @@ function notify(status, detail = '') {
 }
 
 export async function upsertRemoteRecord(storeName, record) {
-  if (!navigator.onLine) return false;
+  if (!navigator.onLine) throw new Error('Thiết bị đang ngoại tuyến.');
 
   const { error } = await supabase.from(SYNC_TABLE).upsert({
     store_name: storeName,
@@ -26,7 +28,7 @@ export async function upsertRemoteRecord(storeName, record) {
 }
 
 export async function removeRemoteRecord(storeName, recordId) {
-  if (!navigator.onLine) return false;
+  if (!navigator.onLine) throw new Error('Thiết bị đang ngoại tuyến.');
 
   const { error } = await supabase.from(SYNC_TABLE)
     .update({ deleted_at: new Date().toISOString() })
@@ -36,32 +38,66 @@ export async function removeRemoteRecord(storeName, recordId) {
   return true;
 }
 
+function schedulePendingSync(delay = 100) {
+  if (syncTimer) window.clearTimeout(syncTimer);
+  syncTimer = window.setTimeout(flushPendingSyncs, delay);
+}
+
+async function flushPendingBatch() {
+  syncTimer = undefined;
+  if (!pendingSyncs.size) return;
+  if (!navigator.onLine) {
+    notify('offline');
+    return;
+  }
+
+  const operations = [...pendingSyncs.entries()];
+  let hasErrors = false;
+  notify('syncing');
+  for (const [key, operation] of operations) {
+    if (pendingSyncs.get(key) !== operation) continue;
+    try {
+      if (operation.action === 'delete') {
+        await removeRemoteRecord(operation.storeName, operation.value);
+      } else {
+        await upsertRemoteRecord(operation.storeName, operation.value);
+      }
+      if (pendingSyncs.get(key) === operation) pendingSyncs.delete(key);
+    } catch (error) {
+      hasErrors = true;
+      notify('error', error.message);
+      console.error('Không thể đồng bộ dữ liệu lên Supabase:', error);
+    }
+  }
+
+  if (pendingSyncs.size) {
+    if (hasErrors) retryDelay = Math.min(retryDelay * 2, 60000);
+    schedulePendingSync(retryDelay);
+  } else {
+    retryDelay = 1000;
+    notify('synced');
+  }
+}
+
+async function flushPendingSyncs() {
+  if (pendingFlush) {
+    await pendingFlush;
+    if (pendingSyncs.size) schedulePendingSync(retryDelay);
+    return;
+  }
+
+  pendingFlush = flushPendingBatch();
+  try {
+    await pendingFlush;
+  } finally {
+    pendingFlush = undefined;
+  }
+}
+
 export function queueRecordSync(action, storeName, value) {
   const recordId = action === 'delete' ? value : value.id;
   pendingSyncs.set(`${storeName}:${recordId}`, { action, storeName, value });
-  if (syncTimer) return;
-
-  syncTimer = window.setTimeout(async () => {
-    syncTimer = undefined;
-    const operations = [...pendingSyncs.values()];
-    pendingSyncs.clear();
-    let hasErrors = false;
-    notify('syncing');
-    for (const operation of operations) {
-      try {
-        if (operation.action === 'delete') {
-          await removeRemoteRecord(operation.storeName, operation.value);
-        } else {
-          await upsertRemoteRecord(operation.storeName, operation.value);
-        }
-      } catch (error) {
-        hasErrors = true;
-        notify('error', error.message);
-        console.error('Không thể đồng bộ dữ liệu lên Supabase:', error);
-      }
-    }
-    if (!hasErrors) notify('synced');
-  }, 100);
+  schedulePendingSync();
 }
 
 export async function syncAllLocalData() {
@@ -89,6 +125,14 @@ function scheduleRealtimeSync() {
 
 export function initializeRealtimeSync() {
   if (realtimeChannel) return realtimeChannel;
+
+  window.addEventListener('online', () => {
+    if (pendingSyncs.size) schedulePendingSync();
+    scheduleRealtimeSync();
+  });
+  window.setInterval(() => {
+    if (navigator.onLine && document.visibilityState !== 'hidden') scheduleRealtimeSync();
+  }, 30000);
 
   realtimeChannel = supabase.channel('app-records-live-sync')
     .on('postgres_changes', {

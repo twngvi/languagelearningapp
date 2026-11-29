@@ -846,13 +846,22 @@ export async function initializeSpeakingPage() {
       showMessage(error.message, 'error');
     });
   };
+  const showSyncError = (event) => {
+    if (event.detail.status === 'error') {
+      showMessage(`Lỗi đồng bộ: ${event.detail.detail}`, 'error');
+    } else if (event.detail.status === 'offline') {
+      showMessage('Đang ngoại tuyến. Thay đổi sẽ được đồng bộ khi có mạng.', 'error');
+    }
+  };
   const stopActivities = () => {
     document.removeEventListener('app:data-synced', refreshAfterSync);
+    document.removeEventListener('app:sync-status', showSyncError);
     stopAutomaticAudio();
     recorder?.discard();
     if (practice) savePractice().catch((error) => console.error('Không thể lưu tiến độ luyện nói:', error));
   };
   document.addEventListener('app:data-synced', refreshAfterSync);
+  document.addEventListener('app:sync-status', showSyncError);
   document.addEventListener('app:stop-activities', stopActivities);
   view.addEventListener('click', (event) => {
     const actionElement = event.target.closest('[data-sentence-action="speak-form"]');

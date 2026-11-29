@@ -1,6 +1,7 @@
 import { supabase } from './supabase.js';
 
 const SYNC_TABLE = 'app_records';
+const SYNC_BATCH_SIZE = 100;
 let syncTimer;
 let pendingFlush;
 let fullSync;
@@ -14,31 +15,45 @@ function notify(status, detail = '') {
 }
 
 export async function upsertRemoteRecord(storeName, record) {
+  return upsertRemoteRecords([{ storeName, record }]);
+}
+
+async function upsertRemoteRecords(records) {
   if (!navigator.onLine) throw new Error('Thiết bị đang ngoại tuyến.');
 
-  const { error } = await supabase.from(SYNC_TABLE).upsert({
-    store_name: storeName,
-    record_id: record.id,
-    record,
-    updated_at: record.updatedAt || new Date().toISOString(),
-    deleted_at: null,
-  }, { onConflict: 'store_name,record_id' });
-  if (error) throw error;
+  for (let index = 0; index < records.length; index += SYNC_BATCH_SIZE) {
+    const rows = records.slice(index, index + SYNC_BATCH_SIZE).map(({ storeName, record }) => ({
+      store_name: storeName,
+      record_id: record.id,
+      record,
+      updated_at: record.updatedAt || new Date().toISOString(),
+      deleted_at: null,
+    }));
+    const { error } = await supabase.from(SYNC_TABLE)
+      .upsert(rows, { onConflict: 'store_name,record_id' });
+    if (error) throw error;
+  }
   return true;
 }
 
 export async function removeRemoteRecord(storeName, recordId) {
+  return removeRemoteRecords(storeName, [recordId]);
+}
+
+async function removeRemoteRecords(storeName, recordIds) {
   if (!navigator.onLine) throw new Error('Thiết bị đang ngoại tuyến.');
 
-  const { error } = await supabase.from(SYNC_TABLE)
-    .update({ deleted_at: new Date().toISOString() })
-    .eq('store_name', storeName)
-    .eq('record_id', recordId);
-  if (error) throw error;
+  for (let index = 0; index < recordIds.length; index += SYNC_BATCH_SIZE) {
+    const { error } = await supabase.from(SYNC_TABLE)
+      .update({ deleted_at: new Date().toISOString() })
+      .eq('store_name', storeName)
+      .in('record_id', recordIds.slice(index, index + SYNC_BATCH_SIZE));
+    if (error) throw error;
+  }
   return true;
 }
 
-function schedulePendingSync(delay = 100) {
+function schedulePendingSync(delay = 300) {
   if (syncTimer) window.clearTimeout(syncTimer);
   syncTimer = window.setTimeout(flushPendingSyncs, delay);
 }
@@ -54,19 +69,45 @@ async function flushPendingBatch() {
   const operations = [...pendingSyncs.entries()];
   let hasErrors = false;
   notify('syncing');
-  for (const [key, operation] of operations) {
-    if (pendingSyncs.get(key) !== operation) continue;
+  const upserts = operations.filter(([, operation]) => operation.action !== 'delete');
+  for (let index = 0; index < upserts.length; index += SYNC_BATCH_SIZE) {
+    const batch = upserts.slice(index, index + SYNC_BATCH_SIZE)
+      .filter(([key, operation]) => pendingSyncs.get(key) === operation);
+    if (!batch.length) continue;
     try {
-      if (operation.action === 'delete') {
-        await removeRemoteRecord(operation.storeName, operation.value);
-      } else {
-        await upsertRemoteRecord(operation.storeName, operation.value);
-      }
-      if (pendingSyncs.get(key) === operation) pendingSyncs.delete(key);
+      await upsertRemoteRecords(batch.map(([, operation]) => ({
+        storeName: operation.storeName,
+        record: operation.value,
+      })));
+      batch.forEach(([key, operation]) => {
+        if (pendingSyncs.get(key) === operation) pendingSyncs.delete(key);
+      });
     } catch (error) {
       hasErrors = true;
       notify('error', error.message);
       console.error('Không thể đồng bộ dữ liệu lên Supabase:', error);
+    }
+  }
+
+  const deletesByStore = new Map();
+  for (const [key, operation] of operations) {
+    if (operation.action !== 'delete' || pendingSyncs.get(key) !== operation) continue;
+    if (!deletesByStore.has(operation.storeName)) deletesByStore.set(operation.storeName, []);
+    deletesByStore.get(operation.storeName).push([key, operation]);
+  }
+  for (const [storeName, deletions] of deletesByStore) {
+    for (let index = 0; index < deletions.length; index += SYNC_BATCH_SIZE) {
+      const batch = deletions.slice(index, index + SYNC_BATCH_SIZE);
+      try {
+        await removeRemoteRecords(storeName, batch.map(([, operation]) => operation.value));
+        batch.forEach(([key, operation]) => {
+          if (pendingSyncs.get(key) === operation) pendingSyncs.delete(key);
+        });
+      } catch (error) {
+        hasErrors = true;
+        notify('error', error.message);
+        console.error('Không thể đồng bộ thao tác xóa lên Supabase:', error);
+      }
     }
   }
 
@@ -240,6 +281,7 @@ async function performFullSync() {
     deleteSyncedRecord,
   );
   const remoteByKey = new Map();
+  const remoteUpserts = [];
   for (const remote of remoteRecords) {
     const key = `${remote.store_name}:${remote.record_id}`;
     remoteByKey.set(key, remote);
@@ -247,7 +289,7 @@ async function performFullSync() {
     if (remote.deleted_at) {
       const localTime = recordTime(local?.record.updatedAt || local?.record.createdAt);
       if (local && localTime > recordTime(remote.deleted_at)) {
-        await upsertRemoteRecord(local.storeName, local.record);
+        remoteUpserts.push(local);
       } else if (local) {
         await deleteSyncedRecord(remote.store_name, remote.record_id);
       }
@@ -268,12 +310,15 @@ async function performFullSync() {
     if (remoteTime > localTime) {
       await saveSyncedRecord(remote.store_name, remoteRecord);
     } else if (localTime > remoteTime) {
-      await upsertRemoteRecord(local.storeName, local.record);
+      remoteUpserts.push(local);
     }
   }
 
   for (const [key, { storeName, record }] of localByKey) {
-    if (!remoteByKey.has(key)) await upsertRemoteRecord(storeName, record);
+    if (!remoteByKey.has(key)) remoteUpserts.push({ storeName, record });
+  }
+  for (let index = 0; index < remoteUpserts.length; index += SYNC_BATCH_SIZE) {
+    await upsertRemoteRecords(remoteUpserts.slice(index, index + SYNC_BATCH_SIZE));
   }
   notify('synced');
   document.dispatchEvent(new CustomEvent('app:data-synced'));
